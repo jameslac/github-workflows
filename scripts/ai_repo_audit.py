@@ -348,7 +348,9 @@ def get_filtered_diff(base_sha: str, head: str, paths: list[str]) -> str:
     chunks: list[str] = []
     for i in range(0, len(paths), 50):
         batch = paths[i : i + 50]
-        chunk = core.run_git(["diff", "--unified=3", f"{base_sha}..{head}", "--", *batch]).strip()
+        chunk = core.run_git(
+            ["-c", "core.quotepath=false", "diff", "--unified=3", f"{base_sha}..{head}", "--", *batch]
+        ).strip()
         if chunk:
             chunks.append(chunk)
     return "\n\n".join(chunks)
@@ -470,6 +472,204 @@ def _read_display_text(path: Path) -> str:
     return core.compact_tscn(raw) if path.suffix == ".tscn" else raw
 
 
+def _normalize_repo_path(raw: str) -> str:
+    """Normalize a repo-relative path string from LLM output or diff headers."""
+    cleaned = raw.strip().strip("`\"'")
+    cleaned = re.sub(r":\d+(?::\d+)?$", "", cleaned)
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.lstrip("/")
+    return cleaned
+
+
+def _slice_clean_lines(text: str, max_chars: int) -> str:
+    """Truncate text to at most max_chars without splitting mid-line or adding marker text."""
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    prefix = text[:max_chars]
+    if "\n" in prefix:
+        return prefix.rsplit("\n", 1)[0]
+    return prefix
+
+
+def _extract_diff_file_path(file_diff: str) -> str:
+    """Extract the repo-relative path from a single file's unified git diff."""
+    header_lines: list[str] = []
+    for line in file_diff.splitlines():
+        if line.startswith("@@ "):
+            break
+        header_lines.append(line)
+
+    plus_path: str | None = None
+    minus_path: str | None = None
+    git_line: str | None = None
+    for line in header_lines:
+        if line.startswith("+++ "):
+            val = line[4:].strip().strip('"')
+            if val and val != "/dev/null":
+                plus_path = val[2:] if val.startswith("b/") else val
+        elif line.startswith("--- "):
+            val = line[4:].strip().strip('"')
+            if val and val != "/dev/null":
+                minus_path = val[2:] if val.startswith("a/") else val
+        elif line.startswith("diff --git "):
+            git_line = line
+
+    if plus_path:
+        return plus_path
+    if minus_path:
+        return minus_path
+    if git_line:
+        match = re.match(r'^diff --git "?a/(.+?)"? "?b/(.+?)"?$', git_line)
+        if match:
+            return match.group(2)
+    return "(unknown)"
+
+
+def split_diff_by_file(diff_text: str) -> list[tuple[str, str]]:
+    """Split a unified git diff into (repo_path, file_diff_block) pairs."""
+    if not diff_text or not diff_text.strip():
+        return []
+    parts = re.split(r"(?m)(?=^diff --git )", diff_text)
+    blocks: list[tuple[str, str]] = []
+    for part in parts:
+        if not part.strip():
+            continue
+        cleaned = part.rstrip("\n")
+        if cleaned.startswith("diff --git "):
+            blocks.append((_extract_diff_file_path(cleaned), cleaned))
+    if blocks:
+        return blocks
+    return [("", diff_text.rstrip("\n"))]
+
+
+def truncate_file_diff_at_hunk_boundary(file_diff: str, max_chars: int) -> tuple[str, bool]:
+    """Keep a file diff header plus as many complete @@ hunks as fit within max_chars."""
+    if max_chars <= 0:
+        return "", True
+    if len(file_diff) <= max_chars:
+        return file_diff.rstrip("\n"), False
+
+    hunk_parts = re.split(r"(?m)(?=^@@ )", file_diff)
+    header = hunk_parts[0]
+    hunks = hunk_parts[1:]
+    if len(header) > max_chars:
+        return "", True
+    if not hunks:
+        return "", True
+
+    kept = [header]
+    used = len(header)
+    kept_hunks = 0
+    for hunk in hunks:
+        if used + len(hunk) <= max_chars:
+            kept.append(hunk)
+            used += len(hunk)
+            kept_hunks += 1
+        else:
+            break
+
+    if kept_hunks == 0:
+        return "", True
+    return "".join(kept).rstrip("\n"), kept_hunks < len(hunks)
+
+
+def truncate_diff_for_budget(diff_text: str, diff_cap: int) -> tuple[str, list[str], list[str]]:
+    """Trim a multi-file diff on file/hunk boundaries without injecting in-band markers.
+
+    Returns (trimmed_diff, truncated_paths, omitted_paths).
+    """
+    if not diff_text or len(diff_text) <= diff_cap:
+        return diff_text, [], []
+
+    file_diffs = split_diff_by_file(diff_text)
+    if len(file_diffs) == 1 and file_diffs[0][0] == "":
+        return _slice_clean_lines(diff_text, diff_cap), ["(diff)"], []
+
+    included_blocks: list[str] = []
+    truncated_paths: list[str] = []
+    omitted_paths: list[str] = []
+    used = 0
+
+    for path, block in file_diffs:
+        sep = 2 if included_blocks else 0
+        remaining = diff_cap - used - sep
+        if len(block) <= remaining:
+            included_blocks.append(block)
+            used += sep + len(block)
+        elif len(block) > diff_cap and remaining >= 500:
+            partial, was_trunc = truncate_file_diff_at_hunk_boundary(block, remaining)
+            if partial:
+                included_blocks.append(partial)
+                used += sep + len(partial)
+                if was_trunc:
+                    truncated_paths.append(path)
+            else:
+                omitted_paths.append(path)
+        else:
+            omitted_paths.append(path)
+
+    if not included_blocks and file_diffs:
+        first_path, first_block = file_diffs[0]
+        partial = _slice_clean_lines(first_block, diff_cap)
+        if partial:
+            included_blocks.append(partial)
+            if first_path in omitted_paths:
+                omitted_paths.remove(first_path)
+            if first_path not in truncated_paths:
+                truncated_paths.append(first_path)
+
+    return "\n\n".join(included_blocks), truncated_paths, omitted_paths
+
+
+def _dedupe_preserving_order(items: list[str] | None) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in items or []:
+        if item and item not in seen:
+            seen.add(item)
+            result.append(item)
+    return result
+
+
+def _format_omitted_budget_section(
+    diff_truncated: list[str] | None = None,
+    diff_omitted: list[str] | None = None,
+    changed_truncated: list[str] | None = None,
+    changed_omitted: list[str] | None = None,
+    full_truncated: list[str] | None = None,
+) -> str:
+    """Format an out-of-band OMITTED DUE TO BUDGET section outside any code fence."""
+    groups = [
+        ("Diff truncated at hunk/line boundary (partial diff shown)", _dedupe_preserving_order(diff_truncated)),
+        ("Diff omitted (whole file(s) dropped to stay within budget)", _dedupe_preserving_order(diff_omitted)),
+        ("Changed file context truncated (trailing lines omitted)", _dedupe_preserving_order(changed_truncated)),
+        ("Changed file full context omitted (diff or summary above)", _dedupe_preserving_order(changed_omitted)),
+        ("Repository file truncated (trailing lines omitted)", _dedupe_preserving_order(full_truncated)),
+    ]
+    lines: list[str] = []
+    for heading, paths in groups:
+        if not paths:
+            continue
+        lines.append(f"- **{heading}:**")
+        for path in paths:
+            lines.append(f"  - `{path}`")
+
+    if not lines:
+        return ""
+
+    return (
+        "## OMITTED DUE TO BUDGET\n\n"
+        "The paths below were truncated or omitted by the audit harness solely to stay within "
+        "the context token budget. These files are complete in the repository—do NOT report "
+        "truncated source, missing closing braces, incomplete functions, or syntax/build errors "
+        "for them.\n\n"
+        + "\n".join(lines)
+    )
+
+
 def collect_incremental_context(
     repo_root: Path,
     base_sha: str,
@@ -480,7 +680,7 @@ def collect_incremental_context(
     commit_log: str,
     config: dict[str, Any],
     budget_tokens: int,
-) -> tuple[str, dict[str, int]]:
+) -> tuple[str, dict[str, Any]]:
     """Build diff-first context with changed files and 1-hop related neighbors."""
     ignored_dirs, ignored_files, ignored_prefixes, code_extensions = get_repo_filter_sets(config)
     max_related = int(config.get("audit_max_related_files", DEFAULT_MAX_RELATED_FILES))
@@ -554,35 +754,71 @@ def collect_incremental_context(
 
     tree_cap = max(2_000, int(budget_chars * 0.20))
     tree_body = "\n".join(tree_lines)
+    tree_note = ""
     if len(tree_body) > tree_cap:
-        tree_body = tree_body[:tree_cap].rsplit("\n", 1)[0] + "\n... [tree truncated]"
-    tree_section = f"## Repository File Tree\n{tree_body}"
+        tree_body = _slice_clean_lines(tree_body, tree_cap)
+        tree_note = "\n\n_Note: repository file tree omitted remaining entries due to context budget._"
+    tree_section = f"## Repository File Tree\n{tree_body}{tree_note}"
     sections.append(tree_section)
     used_chars += len(tree_section)
 
+    truncated_files: set[str] = set()
+    omitted_files: set[str] = set()
+
     diff_cap = max(4_000, int(budget_chars * 0.45))
-    trimmed_diff = diff_text
-    if len(trimmed_diff) > diff_cap:
-        trimmed_diff = trimmed_diff[:diff_cap] + "\n... [diff truncated to stay within incremental token budget]"
-    diff_section = f"## Diff Since Last Successful Audit\n```diff\n{trimmed_diff}\n```"
+    trimmed_diff, diff_truncated, diff_omitted = truncate_diff_for_budget(diff_text, diff_cap)
+    truncated_files.update(p for p in diff_truncated if p and p != "(diff)")
+    omitted_files.update(p for p in diff_omitted if p)
+    if trimmed_diff:
+        diff_note = ""
+        if diff_truncated:
+            listed = ", ".join(f"`{p}`" for p in diff_truncated)
+            diff_note = (
+                f"\n\n> Note: Diff output for {listed} was truncated at clean boundaries by the audit harness "
+                "to stay within the token budget; remaining files/hunks are listed under `OMITTED DUE TO BUDGET`."
+            )
+        diff_section = f"## Diff Since Last Successful Audit\n```diff\n{trimmed_diff}\n```{diff_note}"
+    elif diff_omitted:
+        diff_section = (
+            "## Diff Since Last Successful Audit\n"
+            "> Note: All changed diffs exceeded the incremental diff budget and were omitted by the audit harness; "
+            "see `OMITTED DUE TO BUDGET` below."
+        )
+    else:
+        diff_section = "## Diff Since Last Successful Audit\n(no diff)"
     sections.append(diff_section)
     used_chars += len(diff_section)
 
     changed_blocks: list[str] = []
+    changed_truncated: list[str] = []
+    changed_omitted: list[str] = []
     included_changed = 0
+    max_changed_budget = max(1_000, budget_chars - used_chars)
     for rel_str, content in changed_contents.items():
         remaining = budget_chars - used_chars
         if remaining < 500:
-            break
+            changed_omitted.append(rel_str)
+            continue
         block = f"### File: `{rel_str}`\n```\n{content}\n```"
-        if len(block) > remaining:
-            if remaining < 1_000:
-                break
-            excerpt = content[: remaining - 200] + "\n... [file truncated]"
-            block = f"### File: `{rel_str}`\n```\n{excerpt}\n```"
-        changed_blocks.append(block)
-        used_chars += len(block)
-        included_changed += 1
+        if len(block) <= remaining:
+            changed_blocks.append(block)
+            used_chars += len(block)
+            included_changed += 1
+        elif len(block) > max_changed_budget and remaining >= 1_000:
+            excerpt = _slice_clean_lines(content, max(200, remaining - (260 + len(rel_str) * 2)))
+            note = (
+                f"\n\n> Note: `{rel_str}` exceeds the incremental context budget; "
+                "trailing lines were omitted by the audit harness."
+            )
+            block = f"### File: `{rel_str}` (budget excerpt)\n```\n{excerpt}\n```{note}"
+            changed_blocks.append(block)
+            used_chars += len(block)
+            included_changed += 1
+            changed_truncated.append(rel_str)
+            truncated_files.add(rel_str)
+        else:
+            changed_omitted.append(rel_str)
+    omitted_files.update(changed_omitted)
     if changed_blocks:
         sections.append("## Changed / Added Files (Full Context)\n\n" + "\n\n".join(changed_blocks))
 
@@ -601,12 +837,23 @@ def collect_incremental_context(
     if related_blocks:
         sections.append("## Related / Potentially Impacted Files (1-Hop Context)\n\n" + "\n\n".join(related_blocks))
 
+    omitted_section = _format_omitted_budget_section(
+        diff_truncated=diff_truncated,
+        diff_omitted=diff_omitted,
+        changed_truncated=changed_truncated,
+        changed_omitted=changed_omitted,
+    )
+    if omitted_section:
+        sections.append(omitted_section)
+
     context_blob = "\n\n".join(sections)
     stats = {
         "est_tokens": max(1, len(context_blob) // CHARS_PER_TOKEN),
         "full_repo_est_tokens": full_repo_est_tokens,
         "changed_files": included_changed,
         "related_files": included_related,
+        "truncated_files": sorted(truncated_files),
+        "omitted_files": sorted(omitted_files),
     }
     return context_blob, stats
 
@@ -615,7 +862,7 @@ def collect_full_chunks(
     repo_root: Path,
     config: dict[str, Any],
     budget_tokens: int,
-) -> list[str]:
+) -> tuple[list[str], set[str]]:
     """Split the full-repo baseline into context chunks that each fit the per-request budget.
 
     Every chunk carries the (capped) file tree plus a group of whole files, so no file is
@@ -630,12 +877,15 @@ def collect_full_chunks(
 
     tree_body = "\n".join(f"- {rel_str}" for _, _, rel_str in repo_files)
     tree_cap = int(budget_chars * 0.15)
+    tree_note = ""
     if len(tree_body) > tree_cap:
-        tree_body = tree_body[:tree_cap].rsplit("\n", 1)[0] + "\n... [tree truncated]"
-    tree_section = f"## Repository File Tree\n{tree_body}"
+        tree_body = _slice_clean_lines(tree_body, tree_cap)
+        tree_note = "\n\n_Note: repository file tree omitted remaining entries due to context budget._"
+    tree_section = f"## Repository File Tree\n{tree_body}{tree_note}"
     body_budget = max(2_000, budget_chars - len(tree_section) - 600)
 
-    blocks: list[str] = []
+    blocks: list[tuple[str, str, bool]] = []
+    truncated_files: set[str] = set()
     for path, rel, rel_str in repo_files:
         if not is_code_file(rel, code_extensions):
             continue
@@ -643,29 +893,43 @@ def collect_full_chunks(
         line_count = len(text.splitlines())
         block = f"### File: `{rel_str}` ({line_count} lines)\n```\n{text}\n```"
         if len(block) > body_budget:
-            excerpt = text[: body_budget - 300]
-            block = f"### File: `{rel_str}` ({line_count} lines, truncated)\n```\n{excerpt}\n... [file truncated]\n```"
-        blocks.append(block)
+            excerpt = _slice_clean_lines(text, max(200, body_budget - (320 + len(rel_str) * 2)))
+            note = (
+                f"\n\n> Note: `{rel_str}` exceeds the per-request context budget; "
+                "trailing lines were omitted by the audit harness."
+            )
+            block = f"### File: `{rel_str}` ({line_count} lines, budget excerpt)\n```\n{excerpt}\n```{note}"
+            truncated_files.add(rel_str)
+            blocks.append((rel_str, block, True))
+        else:
+            blocks.append((rel_str, block, False))
 
-    groups: list[list[str]] = []
+    groups: list[tuple[list[str], list[str]]] = []
     current: list[str] = []
+    current_truncated: list[str] = []
     used = 0
-    for block in blocks:
+    for rel_str, block, was_truncated in blocks:
         if current and used + len(block) > body_budget:
-            groups.append(current)
-            current, used = [], 0
+            groups.append((current, current_truncated))
+            current, current_truncated, used = [], [], 0
         current.append(block)
+        if was_truncated:
+            current_truncated.append(rel_str)
         used += len(block) + 2
     if current:
-        groups.append(current)
+        groups.append((current, current_truncated))
     if not groups:
-        return [tree_section]
+        return [tree_section], truncated_files
 
     total = len(groups)
-    return [
-        f"{tree_section}\n\n## Repository Source Files (part {i} of {total})\n\n" + "\n\n".join(group)
-        for i, group in enumerate(groups, start=1)
-    ]
+    chunks: list[str] = []
+    for i, (group, group_truncated) in enumerate(groups, start=1):
+        chunk = f"{tree_section}\n\n## Repository Source Files (part {i} of {total})\n\n" + "\n\n".join(group)
+        omitted_section = _format_omitted_budget_section(full_truncated=group_truncated)
+        if omitted_section:
+            chunk += f"\n\n{omitted_section}"
+        chunks.append(chunk)
+    return chunks, truncated_files
 
 
 def build_audit_prompt(
@@ -721,9 +985,111 @@ Rules:
 - Today's environment is 2026: Godot 4.7, React 19, Vite 6, Tailwind v4, wrangler v4, Kotlin 2.x,
   actions/checkout@v5, actions/setup-python@v6, actions/cache@v5, Google GenAI SDK `client.interactions.create`,
   `gemini-3.8-flash` and `gemini-4-argon` are valid and current. NEVER flag them as non-existent.
+
+Context & Truncation Guardrails (CRITICAL):
+- Any truncation or omission notices/markers (for example `OMITTED DUE TO BUDGET`, `[diff truncated ...]`,
+  `[file truncated]`, `[omitted ...]`, partial hunks, or missing trailing lines) are **harness budget
+  artifacts**, NEVER part of the repository's source files.
+- NEVER file issues about "truncated source code", "truncated snippet", incomplete functions/files,
+  missing closing braces/tags/blocks, or "syntax error / build failure" on any file that was truncated,
+  listed under `OMITTED DUE TO BUDGET`, or only partially shown in a diff.
+- Incremental diffs only show changed hunks (not whole files), and `main` already runs CI
+  (`lint`/`typecheck`/`build`). Focus strictly on real logic, security, correctness, and edge-case bugs
+  visible in complete hunks rather than guessing syntax errors from clipped context.
 {extra_block}{guidelines_block}
 Respond ONLY with JSON matching: {{"summary": str, "issues": [{{"title","severity","category","files","problem","suggested_fix","acceptance_criteria"}}]}}
 """
+
+
+HARNESS_TRUNCATION_MARKER_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bdiff\s+truncated\b", re.IGNORECASE),
+    re.compile(r"\bincremental\s+token\s+budget\b", re.IGNORECASE),
+    re.compile(r"\b(?:file|tree)\s+truncated\b", re.IGNORECASE),
+    re.compile(r"\bomitted\s+due\s+to\s+(?:context\s+|token\s+)?budget\b", re.IGNORECASE),
+    re.compile(r"\btruncated\s+snippet\b", re.IGNORECASE),
+    re.compile(r"\bto\s+stay\s+within\b[^\n.]{0,60}\b(?:token|context)\s+budget\b", re.IGNORECASE),
+    re.compile(r"\baudit\s+harness\b[^\n.]{0,80}\b(?:truncat|omit|budget)\w*\b", re.IGNORECASE),
+    re.compile(r"\b(?:truncat|omit)\w*\b[^\n.]{0,60}\bby\s+the\s+audit\s+harness\b", re.IGNORECASE),
+    re.compile(r"\bcontext\s+budget\b[^\n.]{0,60}\b(?:truncat|omit)\w*\b", re.IGNORECASE),
+    re.compile(
+        r"\[\s*(?:diff\s+truncated|file\s+truncated|tree\s+truncated|omitted|truncated)\b[^\]\n]{0,80}\]",
+        re.IGNORECASE,
+    ),
+)
+
+TRUNCATED_SOURCE_CLAIM_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\btruncat(?:ed|ion)\b", re.IGNORECASE),
+    re.compile(r"\bends?\s+mid[- ](?:file|function|method|class|block|line|statement)\b", re.IGNORECASE),
+    re.compile(r"\bcut\s+off\b", re.IGNORECASE),
+    re.compile(
+        r"\bincomplete\s+(?:file|source|code|function|method|class|block|implementation|syntax|snippet)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:missing|unclosed|unmatched|unterminated)\s+(?:closing\s+)?"
+        r"(?:braces?|brackets?|parenthes(?:is|es)|blocks?|tags?|strings?|quotes?|functions?|syntax)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bunexpected\s+end\s+of\s+(?:file|input)\b", re.IGNORECASE),
+    re.compile(r"\b(?:broken|invalid)\s+(?:[a-z0-9_+#.-]+\s+)?syntax\b", re.IGNORECASE),
+    re.compile(r"\bsyntax\s+error\b|\bparse\s+error\b|\bfails?\s+to\s+(?:parse|compile|build)\b", re.IGNORECASE),
+)
+
+
+def _extract_issue_text_parts(item: dict[str, Any]) -> tuple[str, str]:
+    """Return (primary_text, full_text) extracted from a candidate audit issue."""
+    title = str(item.get("title") or "")
+    problem = str(item.get("problem") or "")
+    raw_evidence = item.get("evidence")
+    if isinstance(raw_evidence, list):
+        evidence = "\n".join(str(x) for x in raw_evidence if x)
+    elif raw_evidence:
+        evidence = str(raw_evidence)
+    else:
+        evidence = ""
+    suggested_fix = str(item.get("suggested_fix") or "")
+    raw_criteria = item.get("acceptance_criteria") or []
+    criteria = (
+        "\n".join(str(x) for x in raw_criteria if x)
+        if isinstance(raw_criteria, list)
+        else str(raw_criteria)
+    )
+    primary_text = "\n".join(part for part in (title, problem, evidence) if part)
+    full_text = "\n".join(part for part in (primary_text, suggested_fix, criteria) if part)
+    return primary_text, full_text
+
+
+def suppression_reason_for_issue(
+    item: dict[str, Any],
+    truncated_files: set[str],
+    omitted_files: set[str] | None = None,
+) -> str | None:
+    """Return a suppression reason if a candidate issue flags harness truncation artifacts."""
+    primary_text, full_text = _extract_issue_text_parts(item)
+    for pattern in HARNESS_TRUNCATION_MARKER_PATTERNS:
+        match = pattern.search(full_text)
+        if match:
+            return f"references harness truncation marker: {match.group(0)!r}"
+
+    guarded_paths = {_normalize_repo_path(p) for p in (truncated_files | (omitted_files or set())) if p}
+    if not guarded_paths:
+        return None
+
+    candidate_files = {_normalize_repo_path(str(f)) for f in (item.get("files") or []) if f}
+    matched_paths = {p for p in guarded_paths if p in candidate_files}
+    for gp in guarded_paths:
+        if re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(gp)}(?![A-Za-z0-9_.-])", primary_text):
+            matched_paths.add(gp)
+
+    if matched_paths:
+        for pattern in TRUNCATED_SOURCE_CLAIM_PATTERNS:
+            if pattern.search(primary_text):
+                return (
+                    "claims truncated/incomplete syntax on budget-truncated file(s): "
+                    + ", ".join(sorted(matched_paths))
+                )
+
+    return None
 
 
 def render_issue_body(
@@ -887,6 +1253,13 @@ def main() -> int:
         mode_base_sha = last_sha
         context_heading = "# Incremental Changes & Related Context"
         contexts = [context_blob]
+        truncated_files = set(inc_stats.get("truncated_files", []))
+        omitted_files = set(inc_stats.get("omitted_files", []))
+        if truncated_files or omitted_files:
+            print(
+                f"Budget trimming: {len(truncated_files)} truncated, "
+                f"{len(omitted_files)} omitted path(s)."
+            )
     else:
         if full_audit:
             reason = "AUDIT_FULL=1 requested"
@@ -897,12 +1270,15 @@ def main() -> int:
         else:
             reason = "no prior audit baseline found (first run)"
         print(f"Audit mode: full baseline ({reason}).")
-        contexts = collect_full_chunks(repo_root, config, full_budget)
+        contexts, truncated_files = collect_full_chunks(repo_root, config, full_budget)
+        omitted_files = set()
         est_total = sum(len(c) for c in contexts) // CHARS_PER_TOKEN
         print(
             f"Full baseline context: ~{est_total:,} tokens across {len(contexts)} request(s) "
             f"(budget ~{full_budget:,} tokens each)."
         )
+        if truncated_files:
+            print(f"Budget trimming: {len(truncated_files)} oversized file(s) truncated.")
         context_heading = "# Full Repository Context"
 
     system_prompt = build_audit_prompt(
@@ -964,11 +1340,16 @@ def main() -> int:
         data, model_label = result
         print(f"Audit summary (part {idx}/{total_chunks}): {data.get('summary', '')}")
 
-        for item in (data.get("issues") or [])[:max_issues]:
-            if created >= max_total:
+        chunk_created = 0
+        for item in data.get("issues") or []:
+            if created >= max_total or chunk_created >= max_issues:
                 break
             title = str(item.get("title", "")).strip()
             if not title:
+                continue
+            suppressed = suppression_reason_for_issue(item, truncated_files, omitted_files)
+            if suppressed:
+                print(f"Suppressed false-positive candidate: {title} ({suppressed})")
                 continue
             norm_title = re.sub(r"\W+", " ", title.lower()).strip()
             fp = make_fingerprint(title, item.get("files", []))
@@ -988,6 +1369,7 @@ def main() -> int:
                 },
             )
             created += 1
+            chunk_created += 1
             known.add(fp)
             known_titles.add(norm_title)
             tracked_lines.append(f"- [open] #{issue['number']}: [AI Audit] {title}")
