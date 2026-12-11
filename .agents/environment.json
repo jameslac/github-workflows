@@ -1,0 +1,3 @@
+{
+  "install": "python3 -m pip install --no-input google-genai pytest pyyaml && (command -v pyenv >/dev/null 2>&1 && pyenv rehash || true) && (if ! command -v shellcheck >/dev/null 2>&1 || ! command -v yamllint >/dev/null 2>&1; then if command -v apt-get >/dev/null 2>&1; then if [ \"$(id -u)\" -eq 0 ]; then apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq shellcheck yamllint; elif command -v sudo >/dev/null 2>&1; then sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq shellcheck yamllint; fi; fi; fi) && (if ! command -v actionlint >/dev/null 2>&1 && command -v go >/dev/null 2>&1; then go install github.com/rhysd/actionlint/cmd/actionlint@latest; fi)"
+}
