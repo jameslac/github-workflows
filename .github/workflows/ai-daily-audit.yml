@@ -32,6 +32,16 @@ on:
         required: false
         type: boolean
         default: false
+    secrets:
+      GEMINI_API_KEY:
+        description: "Google Gemini API key (preferred provider when set)"
+        required: false
+      ANTHROPIC_API_KEY:
+        description: "Anthropic API key (used if GEMINI_API_KEY is unset)"
+        required: false
+      OPENAI_API_KEY:
+        description: "OpenAI API key (used if GEMINI_API_KEY and ANTHROPIC_API_KEY are unset)"
+        required: false
 
 permissions:
   contents: read
@@ -61,7 +71,11 @@ jobs:
           CENTRAL_REF: ${{ inputs.central_ref }}
         run: |
           rm -rf /tmp/github-workflows
-          git clone --depth 1 --branch "$CENTRAL_REF" https://github.com/jameslac/github-workflows.git /tmp/github-workflows
+          mkdir -p /tmp/github-workflows
+          git -C /tmp/github-workflows init -q
+          git -C /tmp/github-workflows remote add origin https://github.com/jameslac/github-workflows.git
+          git -C /tmp/github-workflows fetch --depth 1 -- origin "$CENTRAL_REF"
+          git -C /tmp/github-workflows checkout -q --detach FETCH_HEAD
 
       - name: Restore last audit state
         uses: actions/cache/restore@v5
