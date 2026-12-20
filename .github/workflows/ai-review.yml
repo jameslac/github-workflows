@@ -12,6 +12,16 @@ on:
         required: false
         type: string
         default: "main"
+    secrets:
+      GEMINI_API_KEY:
+        description: "Google Gemini API key"
+        required: false
+      ANTHROPIC_API_KEY:
+        description: "Anthropic API key"
+        required: false
+      OPENAI_API_KEY:
+        description: "OpenAI API key"
+        required: false
 
 permissions:
   contents: read
@@ -43,7 +53,11 @@ jobs:
           CENTRAL_REF: ${{ inputs.central_ref }}
         run: |
           rm -rf /tmp/github-workflows
-          git clone --depth 1 --branch "$CENTRAL_REF" https://github.com/jameslac/github-workflows.git /tmp/github-workflows
+          mkdir -p /tmp/github-workflows
+          git -C /tmp/github-workflows init -q
+          git -C /tmp/github-workflows remote add origin https://github.com/jameslac/github-workflows.git
+          git -C /tmp/github-workflows fetch --depth 1 -- origin "$CENTRAL_REF"
+          git -C /tmp/github-workflows checkout -q --detach FETCH_HEAD
 
       - name: Run Holistic AI PR Reviewer
         env:

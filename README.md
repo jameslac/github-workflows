@@ -15,7 +15,7 @@ Central repository for reusable GitHub Actions workflows across `@jameslac` proj
 
 1. **Add the caller file to the default branch.** Scheduled runs, the **Run workflow** button, and `delete` events only work for workflow files on the default branch (usually `main`). PR-triggered callers work from the PR branch once the file exists in the base branch.
 2. **Actions must be enabled** for the repo (**Settings → Actions → General**). Reusable workflows from `jameslac/github-workflows` are allowed by default for repos you own; if you restricted allowed actions, allow `jameslac/github-workflows/*`.
-3. **Add secrets/variables** under **Settings → Secrets and variables → Actions** (the **Secrets** tab for keys and tokens; the **Variables** tab for plain settings such as `AUDIT_FALLBACK_MODEL`). Callers use `secrets: inherit`, so any secret on the repo is passed through. Variables are read by the central workflow directly.
+3. **Add secrets/variables** under **Settings → Secrets and variables → Actions** (the **Secrets** tab for keys and tokens; the **Variables** tab for plain settings such as `AUDIT_FALLBACK_MODEL`). Pass only the specific secrets each workflow needs using an explicit `secrets:` block (least privilege); existing callers using `secrets: inherit` remain supported for backwards compatibility. Variables are read by the central workflow directly.
 4. **Keep the `permissions:` block in the caller.** A reusable workflow can never get more permissions than its caller grants, so the caller must list at least what the setup section below shows.
 5. **To test,** open the **Actions** tab, pick the workflow, and click **Run workflow** (only for callers with `workflow_dispatch`), or run `gh workflow run <file>.yml --repo owner/name`.
 
@@ -41,7 +41,11 @@ permissions:
 jobs:
   review:
     uses: jameslac/github-workflows/.github/workflows/ai-review.yml@main
-    secrets: inherit
+    secrets:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      # Or pass ANTHROPIC_API_KEY / OPENAI_API_KEY instead if using another provider:
+      # ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      # OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
 ```
 
 2. Ensure at least one AI provider key is set in the repository's **Settings → Secrets and variables → Actions**:
@@ -95,7 +99,11 @@ permissions:
 jobs:
   audit:
     uses: jameslac/github-workflows/.github/workflows/ai-daily-audit.yml@main
-    secrets: inherit
+    secrets:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      # Optional fallback providers (only used if GEMINI_API_KEY is unset):
+      # ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      # OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
     # with:
     #   max_issues: 3
     #   label: ai-audit
@@ -137,7 +145,10 @@ permissions:
 jobs:
   sync:
     uses: jameslac/github-workflows/.github/workflows/pr-merged-sync.yml@main
-    secrets: inherit
+    # Optional — uncomment if you want linked Trello cards moved to Done:
+    # secrets:
+    #   TRELLO_API_KEY: ${{ secrets.TRELLO_API_KEY }}
+    #   TRELLO_TOKEN: ${{ secrets.TRELLO_TOKEN }}
     # with:
     #   trello_done_list: "Done"
 ```
@@ -146,7 +157,7 @@ jobs:
 
 1. Create `.github/workflows/pr-merged-sync.yml` in the repo using the snippet above and merge it to the default branch.
 2. **Issues:** write `Closes #123` (or `Fixes #123` / `Resolves #123`) in the PR description. Only issues in the same repository are closed. No secrets needed.
-3. **Trello (optional):** add the secrets `TRELLO_API_KEY` and `TRELLO_TOKEN` (create them at <https://trello.com/power-ups/admin>; the token needs read/write access) and put the card link (`https://trello.com/c/<id>`) in the PR title or description. Make sure the card's board has an open list named `Done`, or pass `with: trello_done_list: "<list name>"`. Without the secrets the Trello step is skipped and the run still succeeds.
+3. **Trello (optional):** add the secrets `TRELLO_API_KEY` and `TRELLO_TOKEN` (create them at <https://trello.com/power-ups/admin>; the token needs read/write access), uncomment the `secrets:` block above, and put the card link (`https://trello.com/c/<id>`) in the PR title or description. Make sure the card's board has an open list named `Done`, or pass `with: trello_done_list: "<list name>"`. Without the secrets the Trello step is skipped and the run still succeeds.
 4. Merge a test PR that links an issue or card, then check the **Actions** run log (`Closed issue #N`, `Moved Trello card ... to 'Done'`).
 5. To clear extra labels on close, pass `with: cleanup_labels: "label-a,label-b"` (default `ai-in-progress,ai-review,ai-fix`).
 
@@ -174,7 +185,9 @@ permissions:
 jobs:
   cleanup:
     uses: jameslac/github-workflows/.github/workflows/cloudflare-preview-cleanup.yml@main
-    secrets: inherit
+    secrets:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
     # with:
     #   worker_name: my-worker      # default: `name` from the repo's wrangler config
     #   wrangler_version: "latest"  # only used if the repo has no local wrangler (needs >= 4.135.0)
